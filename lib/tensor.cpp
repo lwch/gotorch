@@ -656,7 +656,12 @@ void env_vectorized_step(char **err,
             *entry_prices);
         
         // ============================================================
-        // IMPROVED REWARD SHAPING
+        // IMPROVED REWARD SHAPING v2.0
+        // Changes from v1.0:
+        //   - flat_bonus: 0.00001 -> 0.0001 (10x, discourage overtrading)
+        //   - loss_penalty: 0.3 -> 0.2 (less conservative)
+        //   - NEW: trend_bonus (reward holding in profitable direction)
+        //   - NEW: quick_exit_bonus (reward fast loss cutting)
         // ============================================================
         
         // 1. Base reward: Realized PnL from closing positions
@@ -688,16 +693,34 @@ void env_vectorized_step(char **err,
             close_pnl * 0.5,  // 50% bonus for profitable trades
             torch::zeros_like(close_pnl));
         
-        // 7. Loss penalty: Extra penalty for losing trades
+        // 7. Loss penalty: Extra penalty for losing trades (reduced from 0.3 to be less conservative)
         auto loss_penalty = torch::where(
             close_pnl < 0,
-            torch::abs(close_pnl) * 0.3,  // 30% extra penalty for losses
+            torch::abs(close_pnl) * 0.2,  // 20% extra penalty for losses (was 30%)
             torch::zeros_like(close_pnl));
         
-        // 8. Flat position bonus: Small reward for being flat (reduces overtrading)
+        // 8. Flat position bonus: Reward for being flat (10x bigger to discourage overtrading)
         auto flat_bonus = torch::where(
             new_pos == 0,
-            torch::ones_like(new_pos) * 0.00001,  // Tiny bonus for flat
+            torch::ones_like(new_pos) * 0.0001,  // 10x bigger (was 0.00001)
+            torch::zeros_like(new_pos));
+        
+        // 9. NEW: Trend-following bonus - reward holding positions in profitable direction
+        // If unrealized PnL is positive and staying in position, give bonus
+        auto trend_bonus = torch::where(
+            (new_pos != 0) & (unrealized_pnl > 0) & (new_pos == old_pos),
+            unrealized_pnl * 0.05,  // 5% bonus for riding winners
+            torch::zeros_like(new_pos));
+        
+        // 10. NEW: Quick exit bonus - reward cutting losses early
+        // If closing a losing position (unrealized was negative), give small bonus
+        auto was_losing = torch::where(
+            old_pos != 0,
+            old_pos * (current_prices - *entry_prices) / (*entry_prices + 1e-8),
+            torch::zeros_like(old_pos));
+        auto quick_exit_bonus = torch::where(
+            (new_pos == 0) & (old_pos != 0) & (was_losing < -0.001),  // Was losing >0.1%
+            torch::ones_like(new_pos) * 0.0002,  // Bonus for cutting losses
             torch::zeros_like(new_pos));
         
         // Combine all reward components
@@ -705,6 +728,8 @@ void env_vectorized_step(char **err,
                      + holding_reward 
                      + profit_bonus 
                      + flat_bonus
+                     + trend_bonus
+                     + quick_exit_bonus
                      - trading_penalty 
                      - position_change_penalty 
                      - drawdown_penalty 
