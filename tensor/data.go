@@ -1,8 +1,8 @@
 package tensor
 
 import (
-	"github.com/lwch/gotorch/consts"
-	"github.com/lwch/gotorch/internal/torch"
+	"github.com/empyrealm/gotorch/consts"
+	"github.com/empyrealm/gotorch/internal/torch"
 )
 
 func ARange(n int, dtype consts.ScalarType, opts ...Option) *Tensor {
@@ -187,6 +187,17 @@ func (t *Tensor) Float64Value() []float64 {
 
 func (t *Tensor) BoolValue() []bool {
 	return torch.BoolValue(t.t)
+}
+
+// SetFloat32Value copies float32 data INTO the tensor.
+// This enables loading model weights from saved checkpoints.
+func (t *Tensor) SetFloat32Value(data []float32) {
+	torch.SetFloat32Value(t.t, data)
+}
+
+// SetFloat64Value copies float64 data INTO the tensor.
+func (t *Tensor) SetFloat64Value(data []float64) {
+	torch.SetFloat64Value(t.t, data)
 }
 
 func (t *Tensor) NArrow(dim, start, length int64) *Tensor {

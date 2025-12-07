@@ -1,7 +1,7 @@
 package tensor
 
 import (
-	"github.com/lwch/gotorch/internal/torch"
+	"github.com/empyrealm/gotorch/internal/torch"
 )
 
 func ScaledDotProductAttention(q, k, v, mask *Tensor, drouput float64, isCausal bool) *Tensor {
@@ -36,6 +36,17 @@ func Cat(tensors []*Tensor, dim int) *Tensor {
 		list[i] = t.t
 	}
 	ptr := torch.Cat(list, dim)
+	return New(ptr)
+}
+
+// Stack stacks tensors along a new dimension.
+// All tensors must have the same shape.
+func Stack(tensors []*Tensor, dim int) *Tensor {
+	list := make([]torch.Tensor, len(tensors))
+	for i, t := range tensors {
+		list[i] = t.t
+	}
+	ptr := torch.Stack(list, dim)
 	return New(ptr)
 }
 
