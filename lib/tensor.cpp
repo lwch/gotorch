@@ -699,10 +699,11 @@ void env_vectorized_step(char **err,
             torch::abs(close_pnl) * 0.2,  // 20% extra penalty for losses (was 30%)
             torch::zeros_like(close_pnl));
         
-        // 8. Flat position bonus: Reward for being flat (10x bigger to discourage overtrading)
+        // 8. Flat position bonus: Small reward for being flat AFTER closing a trade
+        // Only give bonus if we just closed a position (was trading, now flat)
         auto flat_bonus = torch::where(
-            new_pos == 0,
-            torch::ones_like(new_pos) * 0.0001,  // 10x bigger (was 0.00001)
+            (new_pos == 0) & (old_pos != 0),  // Only when closing, not when idle
+            torch::ones_like(new_pos) * 0.00005,  // Reduced (was 0.0001)
             torch::zeros_like(new_pos));
         
         // 9. NEW: Trend-following bonus - reward holding positions in profitable direction
