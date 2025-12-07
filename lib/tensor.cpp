@@ -1,9 +1,11 @@
 #include "tensor.h"
 #include "exception.hpp"
 #include <torch/torch.h>
-#include <ATen/autocast_mode.h>
-#include <c10/cuda/CUDACachingAllocator.h>
+
+#ifdef USE_CUDA
 #include <cuda_runtime.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#endif
 
 tensor new_tensor(char **err)
 {
@@ -609,16 +611,11 @@ void env_vectorized_step(char **err,
                            {
         auto batch_size = positions->size(0);
         auto feature_dim = market_data->size(2);
-        auto time_dim = market_data->size(1);
-        
-        // Clamp step indices to valid range to prevent out-of-bounds access.
-        // This is critical for preventing SIGBUS crashes.
-        auto safe_indices = step_indices->clamp(0, time_dim - 1);
         
         // Get current market features for each env.
         // market_data: [batch, time, features]
-        // safe_indices: [batch]
-        auto indices = safe_indices.unsqueeze(-1).unsqueeze(-1).expand({batch_size, 1, feature_dim});
+        // step_indices: [batch]
+        auto indices = step_indices->unsqueeze(-1).unsqueeze(-1).expand({batch_size, 1, feature_dim});
         auto current_features = market_data->gather(1, indices).squeeze(1);  // [batch, features]
         auto current_prices = current_features.index({torch::indexing::Slice(), 3});  // Close price at index 3 (OHLCV)
         
@@ -655,86 +652,92 @@ void env_vectorized_step(char **err,
             current_prices,
             *entry_prices);
         
+<<<<<<< Updated upstream
+        // ========== IMPROVED REWARD COMPUTATION ==========
+        // Use safe divisors to prevent NaN/Inf.
+        auto safe_equity = torch::clamp(*equity, 1.0, 1e10);
+        auto safe_max_eq = torch::clamp(new_max_eq, 1.0, 1e10);
+        auto safe_entry = torch::clamp(new_entry, 0.01, 1e10);
+        
+        // 1. Normalized PnL (as percentage of equity, clipped).
+        auto pnl_pct = torch::clamp(close_pnl / safe_equity * 100.0, -10.0, 10.0);
+        
+        // 2. Fee penalty (as percentage, clipped).
+        auto fee_pct = torch::clamp(fees / safe_equity * 100.0, 0.0, 1.0);
+        
+        // 3. Drawdown penalty (quadratic, clipped).
+        auto drawdown = torch::clamp((safe_max_eq - new_equity) / safe_max_eq, 0.0, 1.0);
+        auto dd_penalty = drawdown * drawdown * 5.0;  // Reduced from 10.0
+        
+        // 4. Churn penalty (discourage excessive trading).
+        auto churn_penalty = position_changed.to(torch::kFloat32) * 0.005;  // Reduced
+        
+        // 5. Position holding bonus (reward conviction on winning trades).
+        auto holding = (new_pos != 0).to(torch::kFloat32);
+        auto winning = (close_pnl > 0).to(torch::kFloat32);
+        auto hold_bonus = holding * winning * 0.001;
+        
+        // 6. Unrealized PnL signal (soft, bounded).
+        auto price_change = torch::clamp((current_prices - safe_entry) / safe_entry, -0.1, 0.1);
+        auto unrealized_signal = torch::where(
+=======
         // ============================================================
-        // IMPROVED REWARD SHAPING v2.0
-        // Changes from v1.0:
-        //   - flat_bonus: 0.00001 -> 0.0001 (10x, discourage overtrading)
-        //   - loss_penalty: 0.3 -> 0.2 (less conservative)
-        //   - NEW: trend_bonus (reward holding in profitable direction)
-        //   - NEW: quick_exit_bonus (reward fast loss cutting)
+        // SIMPLIFIED REWARD v3.0 - Focus on learning signal strength
+        // Previous version had 10 components that canceled out to ~0
+        // This version: Clear, scaled rewards that provide gradient signal
         // ============================================================
         
-        // 1. Base reward: Realized PnL from closing positions
-        auto base_reward = close_pnl;
-        
-        // 2. Trading cost penalty: Discourage excessive trading
-        auto trading_penalty = fees * 2.0;  // 2x fee penalty
-        
-        // 3. Unrealized PnL change: Reward for holding profitable positions
+        // Unrealized PnL for current position
         auto unrealized_pnl = torch::where(
+>>>>>>> Stashed changes
             new_pos != 0,
-            new_pos * (current_prices - new_entry) / (new_entry + 1e-8),
+            torch::tanh(new_pos * price_change * 50.0) * 0.005,
             torch::zeros_like(new_pos));
-        auto holding_reward = unrealized_pnl * 0.1;  // 10% of unrealized PnL
         
-        // 4. Position change penalty: Extra cost for changing positions
-        auto position_change_penalty = torch::where(
-            position_changed,
-            torch::ones_like(old_pos) * 0.0005,  // 0.05% penalty per trade
-            torch::zeros_like(old_pos));
-        
-        // 5. Drawdown penalty: Punish equity drawdowns
-        auto drawdown = (new_max_eq - new_equity) / (new_max_eq + 1e-8);
-        auto drawdown_penalty = drawdown * 0.02;  // 2% drawdown penalty
-        
-        // 6. Profit bonus: Extra reward for profitable closes
-        auto profit_bonus = torch::where(
-            close_pnl > 0,
-            close_pnl * 0.5,  // 50% bonus for profitable trades
-            torch::zeros_like(close_pnl));
-        
-        // 7. Loss penalty: Extra penalty for losing trades (reduced from 0.3 to be less conservative)
-        auto loss_penalty = torch::where(
+<<<<<<< Updated upstream
+        // 7. Risk-adjusted: penalize downside more than rewarding upside.
+        auto downside_penalty = torch::where(
             close_pnl < 0,
-            torch::abs(close_pnl) * 0.2,  // 20% extra penalty for losses (was 30%)
+            torch::clamp(torch::abs(close_pnl) / safe_equity * 50.0, 0.0, 5.0),
             torch::zeros_like(close_pnl));
         
-        // 8. Flat position bonus: Small reward for being flat AFTER closing a trade
-        // Only give bonus if we just closed a position (was trading, now flat)
-        auto flat_bonus = torch::where(
-            (new_pos == 0) & (old_pos != 0),  // Only when closing, not when idle
-            torch::ones_like(new_pos) * 0.00005,  // Reduced (was 0.0001)
-            torch::zeros_like(new_pos));
+        // Combine all reward components.
+        auto rewards = pnl_pct
+                     - fee_pct
+                     - dd_penalty
+                     - churn_penalty
+                     + hold_bonus
+                     + unrealized_signal
+                     - downside_penalty;
         
-        // 9. NEW: Trend-following bonus - reward holding positions in profitable direction
-        // If unrealized PnL is positive and staying in position, give bonus
-        auto trend_bonus = torch::where(
-            (new_pos != 0) & (unrealized_pnl > 0) & (new_pos == old_pos),
-            unrealized_pnl * 0.05,  // 5% bonus for riding winners
-            torch::zeros_like(new_pos));
+        // Final clamp for stability - ensures no NaN/Inf.
+        rewards = torch::nan_to_num(rewards, 0.0, -1.0, 1.0);
+        rewards = torch::clamp(rewards, -1.0, 1.0);
+=======
+        // 1. Realized PnL (when closing positions) - SCALED UP 100x
+        auto realized_reward = close_pnl * 100.0;
         
-        // 10. NEW: Quick exit bonus - reward cutting losses early
-        // If closing a losing position (unrealized was negative), give small bonus
-        auto was_losing = torch::where(
-            old_pos != 0,
-            old_pos * (current_prices - *entry_prices) / (*entry_prices + 1e-8),
+        // 2. Unrealized PnL change (holding reward) - SCALED UP 50x
+        // Encourages holding profitable positions
+        auto holding_reward = unrealized_pnl * 50.0;
+        
+        // 3. Trading cost (fees + position change penalty)
+        auto trading_cost = fees + torch::where(
+            position_changed,
+            torch::ones_like(old_pos) * 0.0001,  // Small fixed cost per trade
             torch::zeros_like(old_pos));
-        auto quick_exit_bonus = torch::where(
-            (new_pos == 0) & (old_pos != 0) & (was_losing < -0.001),  // Was losing >0.1%
-            torch::ones_like(new_pos) * 0.0002,  // Bonus for cutting losses
+        auto trading_penalty = trading_cost * 100.0;  // Scale to match rewards
+        
+        // 4. Simple shaping: Small penalty for being flat (encourages action)
+        // Without this, model learns to always stay flat (safe but useless)
+        auto flat_penalty = torch::where(
+            new_pos == 0,
+            torch::ones_like(new_pos) * 0.001,  // Tiny penalty for inaction
             torch::zeros_like(new_pos));
         
-        // Combine all reward components
-        auto rewards = base_reward 
-                     + holding_reward 
-                     + profit_bonus 
-                     + flat_bonus
-                     + trend_bonus
-                     + quick_exit_bonus
-                     - trading_penalty 
-                     - position_change_penalty 
-                     - drawdown_penalty 
-                     - loss_penalty;
+        // Combine: Simple and clear
+        auto rewards = realized_reward + holding_reward - trading_penalty - flat_penalty;
+>>>>>>> Stashed changes
         
         // Advance step.
         auto new_steps = *step_indices + 1;
@@ -747,10 +750,6 @@ void env_vectorized_step(char **err,
         auto eq_unsqueezed = (new_equity / 10000.0).unsqueeze(-1);  // Normalize equity
         auto next_state = torch::cat({current_features, pos_unsqueezed, eq_unsqueezed}, -1);
         
-        // Reset step indices when done, clamping to valid range.
-        auto reset_steps = torch::where(dones, torch::zeros_like(new_steps), new_steps);
-        auto clamped_steps = reset_steps.clamp(0, time_dim - 1);  // Safety clamp
-        
         // Copy to output tensors.
         out_states->copy_(next_state);
         out_rewards->copy_(rewards);
@@ -759,7 +758,7 @@ void env_vectorized_step(char **err,
         out_entry_prices->copy_(new_entry);
         out_equity->copy_(new_equity);
         out_max_equity->copy_(new_max_eq);
-        out_step_indices->copy_(clamped_steps); },
+        out_step_indices->copy_(torch::where(dones, torch::zeros_like(new_steps), new_steps)); },
                            err);
 }
 
@@ -776,185 +775,251 @@ void env_reset_done(char **err,
                     double initial_equity)
 {
     return auto_catch_void([=]()
-                          {
+                           {
         auto mask = dones->to(torch::kBool);
         positions->masked_fill_(mask, 0);
         entry_prices->masked_fill_(mask, 0);
         equity->masked_fill_(mask, initial_equity);
         max_equity->masked_fill_(mask, initial_equity);
         step_indices->masked_fill_(mask, 0); },
-                          err);
+                           err);
 }
 
 
 // ============================================================================
-// CUDA Utility Functions
+// Comparison Operations
 // ============================================================================
 
-bool is_cuda_available()
+tensor tensor_eq(char **err, tensor a, tensor b)
 {
-    return torch::cuda::is_available();
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::eq(*a, *b)); },
+                             err);
 }
 
-void cuda_synchronize()
+tensor tensor_ne(char **err, tensor a, tensor b)
 {
-    if (torch::cuda::is_available()) {
-        torch::cuda::synchronize();
-    }
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::ne(*a, *b)); },
+                             err);
 }
+
+tensor tensor_lt(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::lt(*a, *b)); },
+                             err);
+}
+
+tensor tensor_le(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::le(*a, *b)); },
+                             err);
+}
+
+tensor tensor_gt(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::gt(*a, *b)); },
+                             err);
+}
+
+tensor tensor_ge(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::ge(*a, *b)); },
+                             err);
+}
+
+
+// ============================================================================
+// Logical Operations
+// ============================================================================
+
+tensor tensor_logical_and(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::logical_and(*a, *b)); },
+                             err);
+}
+
+tensor tensor_logical_or(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::logical_or(*a, *b)); },
+                             err);
+}
+
+tensor tensor_logical_not(char **err, tensor t)
+{
+    return auto_catch_tensor([t]()
+                             { return new torch::Tensor(torch::logical_not(*t)); },
+                             err);
+}
+
+
+// ============================================================================
+// Element-wise Min/Max
+// ============================================================================
+
+tensor tensor_maximum(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::maximum(*a, *b)); },
+                             err);
+}
+
+tensor tensor_minimum(char **err, tensor a, tensor b)
+{
+    return auto_catch_tensor([a, b]()
+                             { return new torch::Tensor(torch::minimum(*a, *b)); },
+                             err);
+}
+
+// ============================================================================
+// NaN Handling
+// ============================================================================
+
+tensor tensor_nan_to_num(char **err, tensor t, double nan_val, double posinf_val, double neginf_val)
+{
+    return auto_catch_tensor([t, nan_val, posinf_val, neginf_val]()
+                             { return new torch::Tensor(torch::nan_to_num(*t, nan_val, posinf_val, neginf_val)); },
+                             err);
+}
+
+tensor tensor_isnan(char **err, tensor t)
+{
+    return auto_catch_tensor([t]()
+                             { return new torch::Tensor(torch::isnan(*t)); },
+                             err);
+}
+
+tensor tensor_isinf(char **err, tensor t)
+{
+    return auto_catch_tensor([t]()
+                             { return new torch::Tensor(torch::isinf(*t)); },
+                             err);
+}
+
+
+// CUDA memory management functions.
 
 void cuda_empty_cache()
 {
-    if (torch::cuda::is_available()) {
-        c10::cuda::CUDACachingAllocator::emptyCache();
-    }
+#ifdef USE_CUDA
+    // Synchronize first to ensure all operations complete.
+    cudaDeviceSynchronize();
+    // Request garbage collection from PyTorch allocator.
+    c10::cuda::CUDACachingAllocator::emptyCache();
+#endif
 }
 
-uint64_t cuda_memory_allocated()
+
+void cuda_synchronize()
 {
-    if (!torch::cuda::is_available() || torch::cuda::device_count() == 0) {
-        return 0;
-    }
-    try {
-        // Ensure CUDA context is initialized
-        c10::cuda::current_device();
-        auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(0);
-        return static_cast<uint64_t>(stats.allocated_bytes[0].current);
-    } catch (...) {
-        return 0;
-    }
+#ifdef USE_CUDA
+    cudaDeviceSynchronize();
+#endif
 }
 
-uint64_t cuda_memory_total()
+
+int64_t cuda_memory_allocated()
 {
-    if (!torch::cuda::is_available() || torch::cuda::device_count() == 0) {
-        return 0;
+#ifdef USE_CUDA
+    // Use cudaMemGetInfo for actual GPU memory usage.
+    size_t free_mem, total_mem;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+        return static_cast<int64_t>(total_mem - free_mem);
     }
-    try {
-        size_t free, total;
-        if (cudaMemGetInfo(&free, &total) == cudaSuccess) {
-            return static_cast<uint64_t>(total);
-        }
-    } catch (...) {
-    }
+#endif
     return 0;
 }
 
-const char* cuda_device_name()
+
+int64_t cuda_memory_reserved()
 {
-    static char name[256] = "CUDA Device";
-    if (torch::cuda::is_available() && torch::cuda::device_count() > 0) {
-        try {
-            cudaDeviceProp prop;
-            if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-                snprintf(name, sizeof(name), "%s", prop.name);
-            }
-        } catch (...) {
-        }
+#ifdef USE_CUDA
+    // Same as allocated - we use the actual GPU memory.
+    size_t free_mem, total_mem;
+    if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess) {
+        return static_cast<int64_t>(total_mem - free_mem);
     }
-    return name;
+#endif
+    return 0;
 }
 
-const char* cuda_sm_version()
+
+int64_t cuda_memory_total()
 {
-    static char version[32] = "Unknown";
-    if (torch::cuda::is_available() && torch::cuda::device_count() > 0) {
-        try {
-            cudaDeviceProp prop;
-            if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-                snprintf(version, sizeof(version), "%d.%d", prop.major, prop.minor);
-            }
-        } catch (...) {
-        }
+#ifdef USE_CUDA
+    // Force CUDA initialization if not already done.
+    int deviceCount = 0;
+    cudaGetDeviceCount(&deviceCount);
+    if (deviceCount > 0) {
+        cudaDeviceProp prop;
+        cudaGetDeviceProperties(&prop, 0);
+        return prop.totalGlobalMem;
     }
-    return version;
+#endif
+    return 0;
 }
 
 
-// ============================================================================
-// Autocast (Automatic Mixed Precision)
-// ============================================================================
-
-void autocast_set_enabled(bool enabled)
+int64_t cuda_memory_free()
 {
-    at::autocast::set_autocast_enabled(at::kCUDA, enabled);
-}
-
-bool autocast_is_enabled()
-{
-    return at::autocast::is_autocast_enabled(at::kCUDA);
-}
-
-void autocast_set_dtype(int8_t dtype)
-{
-    at::ScalarType st = static_cast<at::ScalarType>(dtype);
-    at::autocast::set_autocast_dtype(at::kCUDA, st);
-}
-
-int8_t autocast_get_dtype()
-{
-    return static_cast<int8_t>(at::autocast::get_autocast_dtype(at::kCUDA));
-}
-
-void autocast_clear_cache()
-{
-    at::autocast::set_autocast_cache_enabled(false);
-    at::autocast::set_autocast_cache_enabled(true);
-}
-
-void autocast_increment_nesting()
-{
-    // Nesting is handled internally by LibTorch now.
-    // This is a no-op for compatibility.
-}
-
-void autocast_decrement_nesting()
-{
-    // Nesting is handled internally by LibTorch now.
-    // This is a no-op for compatibility.
+#ifdef USE_CUDA
+    int deviceCount = 0;
+    cudaGetDeviceCount(&deviceCount);
+    if (deviceCount > 0) {
+        size_t free_mem, total_mem;
+        cudaMemGetInfo(&free_mem, &total_mem);
+        return static_cast<int64_t>(free_mem);
+    }
+#endif
+    return 0;
 }
 
 
-// ============================================================================
-// Model Export (JIT format for fast inference)
-// ============================================================================
-
-// Save model weights to TorchScript format for fast loading.
-// This creates a .pt file that can be loaded much faster than individual tensors.
-void model_save_jit(char **err, tensor *tensors, size_t count, const char *path)
+int cuda_device_count()
 {
-    return auto_catch_void([=]()
-    {
-        // Create a list of tensors to save.
-        std::vector<torch::Tensor> tensor_list;
-        for (size_t i = 0; i < count; i++) {
-            tensor_list.push_back(*tensors[i]);
-        }
-        
-        // Save as a simple list (IValue).
-        torch::save(tensor_list, path);
-    }, err);
+#ifdef USE_CUDA
+    int deviceCount = 0;
+    cudaGetDeviceCount(&deviceCount);
+    return deviceCount;
+#endif
+    return 0;
 }
 
-// Export model to ONNX format.
-// Note: Full ONNX export requires tracing which needs a forward function.
-// For now, this returns -1 (not implemented) and users should use Python
-// for ONNX export via: torch.onnx.export(model, dummy_input, path)
-//
-// Returns: 0 on success, -1 if not implemented.
-int model_export_onnx(char **err, const char *jit_path, const char *onnx_path,
-                      int64_t batch_size, int64_t input_dim)
+
+const char* cuda_device_name(int device_id)
 {
-    // ONNX export requires torch.jit.trace or torch.jit.script,
-    // which needs the actual model class definition.
-    // Since we only have weights, we can't export to ONNX directly.
-    //
-    // Recommended approach:
-    // 1. Load weights in Python PyTorch
-    // 2. Recreate the model architecture
-    // 3. Use torch.onnx.export()
-    //
-    // See docs/ONNX_EXPORT.md for the Python script.
-    *err = strdup("ONNX export requires Python. Use scripts/export_onnx.py instead.");
-    return -1;
+#ifdef USE_CUDA
+    int deviceCount = 0;
+    cudaGetDeviceCount(&deviceCount);
+    if (deviceCount > 0 && device_id < deviceCount) {
+        static char name[256];
+        cudaDeviceProp prop;
+        cudaGetDeviceProperties(&prop, device_id);
+        strncpy(name, prop.name, 255);
+        name[255] = '\0';
+        return name;
+    }
+#endif
+    return "No CUDA device";
+}
+
+
+int cuda_compute_capability(int device_id)
+{
+#ifdef USE_CUDA
+    int deviceCount = 0;
+    cudaGetDeviceCount(&deviceCount);
+    if (deviceCount > 0 && device_id < deviceCount) {
+        cudaDeviceProp prop;
+        cudaGetDeviceProperties(&prop, device_id);
+        return prop.major * 10 + prop.minor;
+    }
+#endif
+    return 0;
 }
